@@ -1,2 +1,27 @@
 /data/flickr30k/dataset_flickr30k.json
 /data/MS-COCO/dataset_coco.json
+
+# Python 编译/缓存文件
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 日志文件与目录
+*.log
+log/
+logs/
+
+# 深度学习/机器化学模型检查点文件
+checkpoint/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# 环境变量及敏感数据
+.env
+.env.local
+
+# VS Code 自带的本地个性化配置（可选）
+.vscode/
