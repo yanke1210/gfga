@@ -50,7 +50,7 @@ class GFGA(nn.Module):
 
     def __init__(self, img_dim, txt_dim, global_dim, hid_dim, num_concepts, num_dustbins,
                  num_cross_layers, num_cross_heads, 
-                 sinkhorn_eps, sinkhorn_iters, dropout=0.1) -> None:
+                 sinkhorn_eps, sinkhorn_iters,use_concept_fusion, use_graph_matching, use_dustbin,use_node_masker, dropout=0.1) -> None:
         super(GFGA, self).__init__()
 
         self.img_dim = img_dim
@@ -102,6 +102,11 @@ class GFGA(nn.Module):
         self.txt_dustbin_ln = LayerNorm(hid_dim)
         self.txt_dustbin_proj = nn.Linear(hid_dim, hid_dim)
 
+        self.use_concept_fusion = use_concept_fusion
+        self.use_graph_matching = use_graph_matching
+        self.use_dustbin = use_dustbin
+        self.use_node_masker = use_node_masker
+
     def sinkhorn(self, mu, mv, cost_matrix):
 
         dtype = cost_matrix.dtype
@@ -145,74 +150,97 @@ class GFGA(nn.Module):
             mask[i, 0:length] = False
             mask[i, length:] = True
 
+        if self.use_dustbin:
+            img_dustbins = self.img_dustbin_ln(self.img_dustbins.repeat([batch_size, 1, 1]))
+            txt_dustbins = self.txt_dustbin_ln(self.txt_dustbins.repeat([batch_size, 1, 1]))
+
         # concept-based fusion
-        img_nodes_emb = self.ln1(img_nodes_emb)
-        txt_nodes_emb = self.ln2(txt_nodes_emb)
+        if self.use_concept_fusion:
+            img_nodes_emb = self.ln1(img_nodes_emb)
+            txt_nodes_emb = self.ln2(txt_nodes_emb)
 
-        img_concepts = self.img_concepts.repeat([batch_size, 1, 1]).to(dtype=dtype)
-        img_concepts = self.img_concept_pre_ln(img_concepts)
-        txt_concepts = self.txt_concepts.repeat([batch_size, 1, 1]).to(dtype=dtype)
-        txt_concepts = self.txt_concept_pre_ln(txt_concepts)
-        img_dustbins = self.img_dustbin_ln(self.img_dustbins.repeat([batch_size, 1, 1]))
-        txt_dustbins = self.txt_dustbin_ln(self.txt_dustbins.repeat([batch_size, 1, 1]))
+            img_concepts = self.img_concepts.repeat([batch_size, 1, 1]).to(dtype=dtype)
+            img_concepts = self.img_concept_pre_ln(img_concepts)
+            txt_concepts = self.txt_concepts.repeat([batch_size, 1, 1]).to(dtype=dtype)
+            txt_concepts = self.txt_concept_pre_ln(txt_concepts)
 
-        for i in range(self.num_cross_layers):
+            for i in range(self.num_cross_layers):
 
-            img_concepts = self.i2i_layers[i](src=img_nodes_emb, tgt=img_concepts, key_padding_mask=None)
-            txt_concepts = self.t2t_layers[i](src=txt_nodes_emb, tgt=txt_concepts, key_padding_mask=mask)
+                img_concepts = self.i2i_layers[i](src=img_nodes_emb, tgt=img_concepts, key_padding_mask=None)
+                txt_concepts = self.t2t_layers[i](src=txt_nodes_emb, tgt=txt_concepts, key_padding_mask=mask)
 
-            img_concepts = torch.cat([img_concepts, self.img_dustbin_projs[i](img_dustbins)], dim=1)
-            txt_concepts = torch.cat([txt_concepts, self.txt_dustbin_projs[i](txt_dustbins)], dim=1)
+                if self.use_dustbin:
+                    img_concepts = torch.cat([img_concepts, self.img_dustbin_projs[i](img_dustbins)], dim=1)
+                    txt_concepts = torch.cat([txt_concepts, self.txt_dustbin_projs[i](txt_dustbins)], dim=1)
 
-            txt_nodes_emb = self.i2t_layers[i](src=img_concepts, tgt=txt_nodes_emb, key_padding_mask=None)
-            img_nodes_emb = self.t2i_layers[i](src=txt_concepts, tgt=img_nodes_emb, key_padding_mask=None)
-            img_concepts = img_concepts[:, 0:self.num_concepts]
-            txt_concepts = txt_concepts[:, 0:self.num_concepts]
-
+                txt_nodes_emb = self.i2t_layers[i](src=img_concepts, tgt=txt_nodes_emb, key_padding_mask=None)
+                img_nodes_emb = self.t2i_layers[i](src=txt_concepts, tgt=img_nodes_emb, key_padding_mask=None)
+                img_concepts = img_concepts[:, 0:self.num_concepts]
+                txt_concepts = txt_concepts[:, 0:self.num_concepts]
 
         img_nodes_emb = self.img_out_proj(self.ln3(img_nodes_emb))
         txt_nodes_emb = self.txt_out_proj(self.ln4(txt_nodes_emb))
 
-        # node masker
-        img_query = self.img_query(img_global_emb)
-        img_key = self.img_key(img_nodes_emb)
-        img_nodes_scores = torch.matmul(img_query.unsqueeze(1), img_key.permute(0,2,1)).squeeze(1)
-        img_nodes_scores = img_nodes_scores / (self.hid_dim ** 0.5)
-        img_nodes_scores = self.softmax(img_nodes_scores)
-        
-        txt_query = self.txt_query(txt_global_emb)
-        txt_key = self.txt_key(txt_nodes_emb)
-        txt_nodes_scores = torch.matmul(txt_query.unsqueeze(1), txt_key.permute(0,2,1)).squeeze(1)
-        txt_nodes_scores = txt_nodes_scores / (self.hid_dim ** 0.5)
-        txt_nodes_scores[mask] = -float('inf')
-        txt_nodes_scores = self.softmax(txt_nodes_scores)
-
         # inconsistency-aware graph matching
+        if not self.use_graph_matching:
+            img_cls = img_nodes_emb[:, 0]
+            txt_cls = txt_nodes_emb[:, 0]
+
+            img_cls = F.normalize(img_cls, p=2, dim=-1)
+            txt_cls = F.normalize(txt_cls, p=2, dim=-1)
+
+            s = torch.sum(img_cls * txt_cls, dim=-1)
+
+            return s
+
+        # node masker
+        if self.use_node_masker:
+            img_query = self.img_query(img_global_emb)
+            img_key = self.img_key(img_nodes_emb)
+            img_nodes_scores = torch.matmul(img_query.unsqueeze(1), img_key.permute(0, 2, 1)).squeeze(1)
+            img_nodes_scores = img_nodes_scores / (self.hid_dim ** 0.5)
+            img_nodes_scores = self.softmax(img_nodes_scores)
+
+            txt_query = self.txt_query(txt_global_emb)
+            txt_key = self.txt_key(txt_nodes_emb)
+            txt_nodes_scores = torch.matmul(txt_query.unsqueeze(1), txt_key.permute(0, 2, 1)).squeeze(1)
+            txt_nodes_scores = txt_nodes_scores / (self.hid_dim ** 0.5)
+            txt_nodes_scores[mask] = -float('inf')
+            txt_nodes_scores = self.softmax(txt_nodes_scores)
+        else:
+            img_nodes_scores = torch.ones(batch_size, num_img_nodes, device=device)
+            img_nodes_scores /= num_img_nodes
+
+            # 文本节点包含PAD token
+            txt_nodes_scores = torch.ones(batch_size, num_txt_nodes, device=device)
+            txt_nodes_scores[mask] = 0
+            txt_nodes_scores /= txt_nodes_scores.sum(-1, keepdim=True)
 
         # dustbins
-        img_dustbins = self.img_dustbin_proj(img_dustbins)
-        txt_dustbins = self.txt_dustbin_proj(txt_dustbins)
-        img_nodes_emb = torch.cat([img_nodes_emb, img_dustbins], dim=1)
-        txt_nodes_emb = torch.cat([txt_nodes_emb, txt_dustbins], dim=1)
+        if self.use_dustbin:
+            img_dustbins = self.img_dustbin_proj(img_dustbins)
+            txt_dustbins = self.txt_dustbin_proj(txt_dustbins)
+            img_nodes_emb = torch.cat([img_nodes_emb, img_dustbins], dim=1)
+            txt_nodes_emb = torch.cat([txt_nodes_emb, txt_dustbins], dim=1)
+
+            dustbin_scores = torch.ones([batch_size, self.num_dustbins], device=device) / self.num_dustbins
+            img_nodes_scores = torch.cat([img_nodes_scores, dustbin_scores], dim=-1)
+            txt_nodes_scores = torch.cat([txt_nodes_scores, dustbin_scores], dim=-1)
 
         img_norm_nodes_emb = F.normalize(img_nodes_emb, p=2, dim=-1)
         txt_norm_nodes_emb = F.normalize(txt_nodes_emb, p=2, dim=-1)
-        sim_matrix = torch.matmul(img_norm_nodes_emb, txt_norm_nodes_emb.permute(0,2,1)) # (B, N, M)
+        sim_matrix = torch.matmul(img_norm_nodes_emb, txt_norm_nodes_emb.permute(0, 2, 1))  # (B, N, M)
         cost_matrix = 1 - sim_matrix
 
-        dustbin_scores = torch.ones([batch_size, self.num_dustbins],device=device) / self.num_dustbins
-        img_nodes_scores = torch.cat([img_nodes_scores, dustbin_scores], dim=-1)
-        txt_nodes_scores = torch.cat([txt_nodes_scores, dustbin_scores], dim=-1)
-        
         T = self.sinkhorn(img_nodes_scores, txt_nodes_scores, cost_matrix)
 
-        nodes_s = torch.sum(T[:, 0:num_img_nodes, 0:num_txt_nodes] * sim_matrix[:, 0:num_img_nodes, 0:num_txt_nodes], dim=[-1,-2])
+        nodes_s = torch.sum(T[:, 0:num_img_nodes, 0:num_txt_nodes] * sim_matrix[:, 0:num_img_nodes, 0:num_txt_nodes],
+                            dim=[-1, -2])
 
         s = nodes_s.reshape(-1)
-                
+
         return s
 
-        
     def visualize_forward(self, img_global_emb, img_nodes_emb, txt_global_emb, txt_nodes_emb, lengths,
                           img_token_idx=None, txt_token_idx=None):
         batch_size, num_img_nodes, _ = img_nodes_emb.shape

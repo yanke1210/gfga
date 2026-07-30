@@ -11,7 +11,8 @@ class Wrapper(object):
 
     def __init__(self, clip_name, img_dim, txt_dim, global_dim, hid_dim, num_concepts, num_dustbins,
                 num_cross_layers, num_cross_heads, sinkhorn_eps, sinkhorn_iters, device, grad_clip, lr, clip_param, 
-                num_epochs, warmup_steps):
+                num_epochs, warmup_steps,
+                use_concept_fusion, use_graph_matching, use_dustbin,use_node_masker):
 
         self.device = device
         self.grad_clip = grad_clip
@@ -30,7 +31,9 @@ class Wrapper(object):
         # GFGA
         self.model = GFGA(img_dim=img_dim, txt_dim=txt_dim, global_dim=global_dim, hid_dim=hid_dim, num_cross_heads=num_cross_heads,
                          num_concepts=num_concepts, num_dustbins=num_dustbins,
-                          num_cross_layers=num_cross_layers, sinkhorn_eps=sinkhorn_eps, sinkhorn_iters=sinkhorn_iters, dropout=0)
+                          num_cross_layers=num_cross_layers, sinkhorn_eps=sinkhorn_eps, sinkhorn_iters=sinkhorn_iters,
+                          use_concept_fusion=use_concept_fusion, use_graph_matching=use_graph_matching,
+                          use_dustbin=use_dustbin, use_node_masker=use_node_masker,dropout=0)
         
         # optimizer
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr, betas=[0.9,0.98], weight_decay=0.05)

@@ -1,5 +1,5 @@
 {
-    "exp_name":"coco_gfga",
+    "exp_name":"coco_gfga_seed1",
     "clip_checkpoint":"coco_clip_vit_l14_fft",
     "clip_name":"ViT-L/14",
     "data_name":"MS-COCO",
@@ -23,5 +23,9 @@
     "num_epochs":20,
     "k_candidates":50,
     "warmup_steps":200,
-    "seed":1
+    "seed":1,
+    "use_concept_fusion":true,
+    "use_graph_matching":true,
+    "use_node_masker":true,
+    "use_dustbin":true
 }

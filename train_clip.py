@@ -12,6 +12,8 @@ def main():
     # config file
     parser = argparse.ArgumentParser()
     parser.add_argument('--config_file', type=str, default='./configs/flickr30k_clip_config.json', help='path of config file')
+    parser.add_argument('--dataset_root', type=str, help='root path of dataset')
+
     args = parser.parse_args()
     with open(args.config_file, 'r') as f:
         config = json.load(f)
@@ -33,7 +35,7 @@ def main():
         model.load_state_dict(checkpoint['best_val_param'])
     model.to(device)
 
-    dataloaders = get_dataloaders('./data/'+config['data_name'], config['data_file'], 
+    dataloaders = get_dataloaders(args.dataset_root+config['data_name'], config['data_file'], 
                                   model.transform, config['batch_size'])
     train_loader = dataloaders['train']
     print('finish loading data')

@@ -15,6 +15,8 @@ def main():
     
     parser = argparse.ArgumentParser()
     parser.add_argument('--config_file', type=str, default='./configs/flickr30k_gfga_config.json', help='path of config file')
+    parser.add_argument('--dataset_root', type=str, help='root path of dataset')
+
     args = parser.parse_args()
     with open(args.config_file, 'r') as f:
         config = json.load(f)
@@ -29,7 +31,7 @@ def main():
     else:
         coco_checkpoint = None
     config = checkpoint['config'] if checkpoint is not None else config
-    print(config)
+    logger.info('config file is: %s ' %(config))
     _, clip_checkpoint = load_checkpoint(config['clip_checkpoint'], need_logger=False)
 
     # Construct the wrapper
@@ -50,7 +52,11 @@ def main():
                 lr=config['lr'],
                 clip_param=clip_checkpoint['best_val_param'],
                 num_epochs=config['num_epochs'],
-                warmup_steps=config['warmup_steps'])
+                warmup_steps=config['warmup_steps'],
+                use_concept_fusion=config['use_concept_fusion'],
+                use_graph_matching=config['use_graph_matching'],
+                use_dustbin=config['use_dustbin'],
+                use_node_masker=config['use_node_masker'])
     wrapper.to(device)
     if coco_checkpoint is not None:
         wrapper.load_state_dict(coco_checkpoint['best_val_param'])
@@ -61,7 +67,7 @@ def main():
     del clip_checkpoint
         
 
-    dataloaders = get_dataloaders('./data/'+config['data_name'], config['data_file'], 
+    dataloaders = get_dataloaders(args.dataset_root+config['data_name'], config['data_file'], 
                                   wrapper.clip_model.transform, config['batch_size'])
     print('start training')
 
