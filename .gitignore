@@ -25,3 +25,6 @@ checkpoints/
 
 # VS Code 自带的本地个性化配置（可选）
 .vscode/
+
+# JetBrains IDE 本地配置
+.idea/

@@ -27,7 +27,7 @@ def main():
     exp_name = config['exp_name']
     logger, checkpoint = load_checkpoint(exp_name)
     if config['data_name'] == 'flickr30k':
-        _, coco_checkpoint = load_checkpoint('coco_gfga', False)
+        _, coco_checkpoint = load_checkpoint('coco_gfga_mlm', False)
     else:
         coco_checkpoint = None
     config = checkpoint['config'] if checkpoint is not None else config

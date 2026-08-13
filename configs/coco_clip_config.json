@@ -1,15 +1,23 @@
 {
-    "exp_name":"coco_clip_vit_l14_fft",
+    "exp_name":"coco_clip_vit_l14_fft_mlm24",
     "data_name":"MS-COCO",
     "data_file":"dataset_coco.json",
     "num_txts_per_img":5,
-    "batch_size":64,
+    "batch_size":32,
     "shuffle":true,
     "device":"cuda:0",
     "clip_name":"ViT-L/14",
-    "lr":1e-8,
-    "num_epochs":4,
+    "lr":1e-7,
+    "num_epochs":5,
     "k_candidates":0,
     "grad_clip":2.0,
-    "seed":1
+    "seed":1,
+    "use_mlm":true,
+    "mlm_loss_weight":0.1,
+    "cmt_depth":4,
+    "vocab_size":49408,
+    "text_length":77,
+    "mlm_lr_factor":5.0,
+    "img_dim":1024,
+    "txt_dim":768
 }

@@ -6,16 +6,22 @@ import logging
 import numpy as np
 from PIL import Image
 import random
+from utils.simple_tokenizer import SimpleTokenizer
+from utils.tokenize import tokenize,build_random_masked_tokens_and_labels
 
 class ImgTxtDataset(Dataset):
 
-    def __init__(self, images, texts, transform):
+    def __init__(self, images, texts, transform,use_mlm=False,text_length=77):
 
         super(ImgTxtDataset, self).__init__()
 
         self.transform = transform
         self.images = images
         self.texts = texts
+
+        self.use_mlm = use_mlm
+        self.text_length = text_length
+        self.tokenizer = SimpleTokenizer() if use_mlm else None
     
     def __len__(self):
         return len(self.texts)
@@ -25,8 +31,14 @@ class ImgTxtDataset(Dataset):
         image = self.images[index]
         with Image.open(image).convert("RGB") as image:
             image = self.transform(image)
-            #image = image
         text = self.texts[index]
+
+        if self.use_mlm:
+            caption_tokens = tokenize(text,self.tokenizer,self.text_length)
+            mlm_ids,mlm_labels = build_random_masked_tokens_and_labels(
+                caption_tokens.cpu().numpy().copy(),self.tokenizer
+            )
+            return image, text, mlm_ids, mlm_labels, index
         return image, text, index
 
 def collate_fn(data):
@@ -35,9 +47,17 @@ def collate_fn(data):
     images = torch.stack(images, dim=0)
    
     return images, list(texts), torch.tensor(indexes)
- 
 
-def get_dataloaders(data_dir, data_file, transform, batch_size):
+def collate_fn_mlm(data):
+
+    images,texts,mlm_ids,mlm_labels,indexes = zip(*data)
+    images = torch.stack(images,dim=0)
+    mlm_ids = torch.stack(mlm_ids,dim=0)
+    mlm_labels = torch.stack(mlm_labels,dim=0)
+
+    return images, list(texts),mlm_ids,mlm_labels, torch.tensor(indexes)
+
+def get_dataloaders(data_dir, data_file, transform, batch_size,use_mlm=False,text_length=77):
     with open(os.path.join(data_dir, data_file), 'r') as f:
         data = json.load(f)
     
@@ -61,8 +81,14 @@ def get_dataloaders(data_dir, data_file, transform, batch_size):
     dataloaders = {}
     datasets = {}
     for split in ['train', 'val', 'test']:
-        dataset = ImgTxtDataset(raw_data[split]['images'], raw_data[split]['texts'], transform)
-        dataloader = DataLoader(dataset, batch_size, shuffle=(split == 'train'), collate_fn=collate_fn, num_workers=8, pin_memory=True)
+        split_use_mlm = use_mlm and split=="train"
+
+        dataset = ImgTxtDataset(
+            raw_data[split]['images'], raw_data[split]['texts'], transform,
+            use_mlm=split_use_mlm,text_length = text_length
+        )
+        fn = collate_fn_mlm if split_use_mlm else collate_fn
+        dataloader = DataLoader(dataset, batch_size, shuffle=(split == 'train'), collate_fn=fn, num_workers=4, pin_memory=True)
         dataloaders[split] = dataloader
         datasets[split] = dataset
     
@@ -107,11 +133,14 @@ def load_checkpoint(exp_name, need_logger=True):
     
     return logger, checkpoint
 
-def save_checkpoint(exp_name, config, epoch, best_rsum, last_param, best_val_param):
+def save_checkpoint(exp_name, config, epoch, best_rsum, last_param, best_val_param,
+                    last_mlm_param=None,best_mlm_param = None):
     checkpoint_dir = './checkpoints/' + exp_name
     checkpoint_file = os.path.join(checkpoint_dir, 'checkpoint.pth.tar')
     checkpoint = {'config':config, 'epoch':epoch, 'best_rsum':best_rsum, 
-                'last_param':last_param, 'best_val_param':best_val_param}
+                'last_param':last_param, 'best_val_param':best_val_param,
+                'last_mlm_param':last_mlm_param,'best_mlm_param':best_mlm_param
+                }
     torch.save(checkpoint, checkpoint_file)
 
 def set_seed(seed):
