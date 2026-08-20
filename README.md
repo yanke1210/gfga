@@ -85,7 +85,7 @@ python train_clip.py --config_file=./configs/coco_clip_config.json
 
 ## 4. Train GFGA
 
-Once CLIP is fine-tuned, you can train the GFGA model. 
+Once CLIP is fine-tuned (with MLM), train the GFGA model. CLIP stays frozen. Matching still uses clean captions; a separate MLM head predicts masked tokens from **GFGA-fused text nodes**, so concept fusion is supervised by MLM.
 
 > ⚠️ **Important Note:** The GFGA model trained on Flickr30k is initialized using the weights trained on MS-COCO. Therefore, **you must train GFGA on the MS-COCO dataset first.**
 

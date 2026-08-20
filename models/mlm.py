@@ -80,3 +80,34 @@ class CrossModalMLM(nn.Module):
         scores = self.mlm_head(x[mask])
         labels = mlm_labels[mask]
         return scores, labels
+
+
+class NodeMLMHead(nn.Module):
+    """Predict masked tokens from GFGA-fused text nodes."""
+
+    def __init__(self, hid_dim, vocab_size):
+        super(NodeMLMHead, self).__init__()
+        self.hid_dim = hid_dim
+        self.vocab_size = vocab_size
+        self.mlm_head = nn.Sequential(
+            OrderedDict([
+                ('dense', nn.Linear(hid_dim, hid_dim)),
+                ('gelu', QuickGELU()),
+                ('ln', LayerNorm(hid_dim)),
+                ('fc', nn.Linear(hid_dim, vocab_size))
+            ])
+        )
+        fc_std = (2 * hid_dim) ** -0.5
+        proj_std = hid_dim ** -0.5
+        nn.init.normal_(self.mlm_head.dense.weight, std=fc_std)
+        nn.init.normal_(self.mlm_head.fc.weight, std=proj_std)
+
+    def forward(self, txt_feats, mlm_labels):
+        mask = mlm_labels.ne(0)
+        if not mask.any():
+            scores = txt_feats.new_zeros((0, self.vocab_size))
+            labels = mlm_labels.new_zeros((0,), dtype=torch.long)
+            return scores, labels
+        scores = self.mlm_head(txt_feats[mask])
+        labels = mlm_labels[mask]
+        return scores, labels

@@ -22,15 +22,18 @@ def main():
         config = json.load(f)
     
     set_seed(config['seed'])
+    use_mlm = config.get('use_mlm', False)
     
     # checkpoint
     exp_name = config['exp_name']
     logger, checkpoint = load_checkpoint(exp_name)
-    if config['data_name'] == 'flickr30k':
-        _, coco_checkpoint = load_checkpoint('coco_gfga_mlm', False)
+    init_ckpt_name = config.get('gfga_init_checkpoint')
+    if init_ckpt_name:
+        _, init_checkpoint = load_checkpoint(init_ckpt_name, False)
     else:
-        coco_checkpoint = None
+        init_checkpoint = None
     config = checkpoint['config'] if checkpoint is not None else config
+    use_mlm = config.get('use_mlm', False)
     logger.info('config file is: %s ' %(config))
     _, clip_checkpoint = load_checkpoint(config['clip_checkpoint'], need_logger=False)
 
@@ -56,24 +59,35 @@ def main():
                 use_concept_fusion=config['use_concept_fusion'],
                 use_graph_matching=config['use_graph_matching'],
                 use_dustbin=config['use_dustbin'],
-                use_node_masker=config['use_node_masker'])
+                use_node_masker=config['use_node_masker'],
+                use_mlm=use_mlm,
+                mlm_loss_weight=config.get('mlm_loss_weight', 0.1),
+                vocab_size=config.get('vocab_size', 49408),
+                mlm_lr_factor=config.get('mlm_lr_factor', 5.0))
     wrapper.to(device)
-    if coco_checkpoint is not None:
-        wrapper.load_state_dict(coco_checkpoint['best_val_param'])
+    if init_checkpoint is not None:
+        wrapper.load_state_dict(init_checkpoint['best_val_param'])
+        if use_mlm:
+            wrapper.load_mlm_state_dict(init_checkpoint.get('best_mlm_param'))
     if checkpoint is not None:
         wrapper.load_state_dict(checkpoint['best_val_param'])
-    if coco_checkpoint is not None:
-        del coco_checkpoint
+        if use_mlm:
+            wrapper.load_mlm_state_dict(checkpoint.get('best_mlm_param'))
+    if init_checkpoint is not None:
+        del init_checkpoint
     del clip_checkpoint
         
 
     dataloaders = get_dataloaders(args.dataset_root+config['data_name'], config['data_file'], 
-                                  wrapper.clip_model.transform, config['batch_size'])
+                                  wrapper.clip_model.transform, config['batch_size'],
+                                  use_mlm=use_mlm,
+                                  text_length=config.get('text_length', 77))
     print('start training')
 
     start_epoch = checkpoint['epoch'] if checkpoint is not None else 1
     best_rsum = checkpoint['best_rsum'] if checkpoint is not None else 0
     best_val_param = checkpoint['best_val_param'] if checkpoint is not None else None
+    best_mlm_param = checkpoint.get('best_mlm_param') if checkpoint is not None else None
     num_epochs = config['num_epochs']
     del checkpoint
 
@@ -82,7 +96,7 @@ def main():
     for epoch in range(start_epoch, num_epochs+1):
 
         #train for one epoch
-        train(dataloaders['train'], wrapper, epoch, num_epochs)
+        train(dataloaders['train'], wrapper, epoch, num_epochs, use_mlm)
 
         # evaluate on validation set
         with torch.no_grad():
@@ -94,14 +108,26 @@ def main():
         if rsum > best_rsum:
             best_rsum = rsum
             best_val_param = {k: v.cpu() for k, v in wrapper.state_dict().items()}
+            if use_mlm:
+                best_mlm_param = {k: v.cpu() for k, v in wrapper.mlm_state_dict().items()}
             logger.info('Epoch [%d/%d] best validation model has been saved.' %(epoch, num_epochs))
         
-        save_checkpoint(exp_name=exp_name, config=config, epoch=epoch+1, best_rsum=best_rsum,
-                        last_param=wrapper.state_dict(), best_val_param=best_val_param)
+        save_checkpoint(
+            exp_name=exp_name,
+            config=config,
+            epoch=epoch+1,
+            best_rsum=best_rsum,
+            last_param=wrapper.state_dict(),
+            best_val_param=best_val_param,
+            last_mlm_param=wrapper.mlm_state_dict() if use_mlm else None,
+            best_mlm_param=best_mlm_param
+        )
     
     print('start testing')
     best_val_param = {k: v.cuda() for k,v in best_val_param.items()}
     wrapper.load_state_dict(best_val_param)
+    if use_mlm and best_mlm_param is not None:
+        wrapper.load_mlm_state_dict(best_mlm_param)
     with torch.no_grad():
         r1, r5, r10, medr, meanr, r1i, r5i, r10i, medri, meanri, rsum = validate(wrapper, dataloaders['test'], config['k_candidates'])
 
@@ -110,15 +136,26 @@ def main():
     
 
 
-def train(train_loader, wrapper, epoch, num_epochs):
+def train(train_loader, wrapper, epoch, num_epochs, use_mlm=False):
     wrapper.train()
 
     bar = tqdm(total=len(train_loader), desc='Epoch [%d/%d]' %(epoch, num_epochs))
 
     for i, train_data in enumerate(train_loader):
-        images, texts, ids = train_data
-        itc_loss= wrapper.train_emb(images, texts)
-        bar.set_postfix(itc='%.4f'%(itc_loss))
+        if use_mlm:
+            images, texts, mlm_ids, mlm_labels, ids = train_data
+            mlm_ids = mlm_ids.to(wrapper.device)
+            mlm_labels = mlm_labels.to(wrapper.device)
+            loss = wrapper.train_emb(images, texts, mlm_ids, mlm_labels)
+            bar.set_postfix(
+                itc='%.4f'% loss['itc_loss'],
+                mlm='%.4f'% loss['mlm_loss'],
+                acc='%.4f'% loss['mlm_acc']
+            )
+        else:
+            images, texts, ids = train_data
+            loss = wrapper.train_emb(images, texts)
+            bar.set_postfix(itc='%.4f'% loss['itc_loss'])
         bar.update(1)
     
     bar.close()

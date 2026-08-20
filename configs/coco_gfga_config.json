@@ -1,5 +1,5 @@
 {
-    "exp_name":"coco_gfga_mlm",
+    "exp_name":"coco_gfga_with_mlm",
     "clip_checkpoint":"coco_clip_vit_l14_fft_mlm24",
     "clip_name":"ViT-L/14",
     "data_name":"MS-COCO",
@@ -27,5 +27,10 @@
     "use_concept_fusion":true,
     "use_graph_matching":true,
     "use_node_masker":true,
-    "use_dustbin":true
+    "use_dustbin":true,
+    "use_mlm":true,
+    "mlm_loss_weight":0.1,
+    "vocab_size":49408,
+    "text_length":77,
+    "mlm_lr_factor":5.0
 }

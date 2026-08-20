@@ -134,18 +134,19 @@ class GFGA(nn.Module):
     def txt_hook(self, grad):
         self.txt_grad = grad
 
-    def forward(self, img_global_emb, img_nodes_emb, txt_global_emb, txt_nodes_emb, lengths):
-
-        batch_size, num_img_nodes, _ = img_nodes_emb.shape
-        batch_size, num_txt_nodes, _ = txt_nodes_emb.shape
-        dtype = img_global_emb.dtype
-        device = img_global_emb.device
+    def encode_fused_nodes(self, img_nodes_emb, txt_nodes_emb, lengths, dtype=None):
+        """Project local nodes, run concept fusion, and apply output projections."""
+        batch_size, _, _ = img_nodes_emb.shape
+        _, num_txt_nodes, _ = txt_nodes_emb.shape
+        device = img_nodes_emb.device
+        if dtype is None:
+            dtype = img_nodes_emb.dtype
         lengths = lengths.to(device=device)
 
         img_nodes_emb = self.img_in_proj(img_nodes_emb)
         txt_nodes_emb = self.txt_in_proj(txt_nodes_emb)
 
-        mask = torch.zeros(batch_size, num_txt_nodes, dtype=torch.bool).to(txt_nodes_emb.device)
+        mask = torch.zeros(batch_size, num_txt_nodes, dtype=torch.bool, device=device)
         for i, length in enumerate(lengths):
             mask[i, 0:length] = False
             mask[i, length:] = True
@@ -154,7 +155,6 @@ class GFGA(nn.Module):
             img_dustbins = self.img_dustbin_ln(self.img_dustbins.repeat([batch_size, 1, 1]))
             txt_dustbins = self.txt_dustbin_ln(self.txt_dustbins.repeat([batch_size, 1, 1]))
 
-        # concept-based fusion
         if self.use_concept_fusion:
             img_nodes_emb = self.ln1(img_nodes_emb)
             txt_nodes_emb = self.ln2(txt_nodes_emb)
@@ -180,6 +180,18 @@ class GFGA(nn.Module):
 
         img_nodes_emb = self.img_out_proj(self.ln3(img_nodes_emb))
         txt_nodes_emb = self.txt_out_proj(self.ln4(txt_nodes_emb))
+        return img_nodes_emb, txt_nodes_emb, mask
+
+    def forward(self, img_global_emb, img_nodes_emb, txt_global_emb, txt_nodes_emb, lengths):
+
+        batch_size, num_img_nodes, _ = img_nodes_emb.shape
+        batch_size, num_txt_nodes, _ = txt_nodes_emb.shape
+        dtype = img_global_emb.dtype
+        device = img_global_emb.device
+
+        img_nodes_emb, txt_nodes_emb, mask = self.encode_fused_nodes(
+            img_nodes_emb, txt_nodes_emb, lengths, dtype=dtype
+        )
 
         # inconsistency-aware graph matching
         if not self.use_graph_matching:
@@ -218,8 +230,8 @@ class GFGA(nn.Module):
 
         # dustbins
         if self.use_dustbin:
-            img_dustbins = self.img_dustbin_proj(img_dustbins)
-            txt_dustbins = self.txt_dustbin_proj(txt_dustbins)
+            img_dustbins = self.img_dustbin_proj(self.img_dustbin_ln(self.img_dustbins.repeat([batch_size, 1, 1])))
+            txt_dustbins = self.txt_dustbin_proj(self.txt_dustbin_ln(self.txt_dustbins.repeat([batch_size, 1, 1])))
             img_nodes_emb = torch.cat([img_nodes_emb, img_dustbins], dim=1)
             txt_nodes_emb = torch.cat([txt_nodes_emb, txt_dustbins], dim=1)
 

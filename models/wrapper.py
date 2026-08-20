@@ -5,6 +5,8 @@ from .CLIP import FineTunedCLIP
 import torch.nn.functional as F
 from torch.optim.lr_scheduler import LambdaLR, LinearLR
 from .gfga import GFGA
+from .mlm import NodeMLMHead
+from .objectives import compute_mlm
 
 class Wrapper(object):
 
@@ -12,7 +14,8 @@ class Wrapper(object):
     def __init__(self, clip_name, img_dim, txt_dim, global_dim, hid_dim, num_concepts, num_dustbins,
                 num_cross_layers, num_cross_heads, sinkhorn_eps, sinkhorn_iters, device, grad_clip, lr, clip_param, 
                 num_epochs, warmup_steps,
-                use_concept_fusion, use_graph_matching, use_dustbin,use_node_masker):
+                use_concept_fusion, use_graph_matching, use_dustbin,use_node_masker,
+                use_mlm=False, mlm_loss_weight=0.1, vocab_size=49408, mlm_lr_factor=5.0):
 
         self.device = device
         self.grad_clip = grad_clip
@@ -20,6 +23,8 @@ class Wrapper(object):
         self.hid_dim = hid_dim
         self.img_dim = img_dim
         self.txt_dim = txt_dim
+        self.use_mlm = use_mlm
+        self.mlm_loss_weight = mlm_loss_weight
 
         # fine-tuned clip (frozen)
         self.clip_model = FineTunedCLIP(clip_name, 1e-8, device, grad_clip)
@@ -34,23 +39,40 @@ class Wrapper(object):
                           num_cross_layers=num_cross_layers, sinkhorn_eps=sinkhorn_eps, sinkhorn_iters=sinkhorn_iters,
                           use_concept_fusion=use_concept_fusion, use_graph_matching=use_graph_matching,
                           use_dustbin=use_dustbin, use_node_masker=use_node_masker,dropout=0)
+
+        self.mlm_head = None
+        param_groups = [{'params': list(self.model.parameters()), 'lr': lr}]
+        self.tune_params = list(self.model.parameters())
+        if self.use_mlm:
+            self.mlm_head = NodeMLMHead(hid_dim=hid_dim, vocab_size=vocab_size)
+            param_groups.append({
+                'params': list(self.mlm_head.parameters()),
+                'lr': lr * mlm_lr_factor
+            })
+            self.tune_params = self.tune_params + list(self.mlm_head.parameters())
         
         # optimizer
-        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr, betas=[0.9,0.98], weight_decay=0.05)
+        self.optimizer = torch.optim.AdamW(param_groups, lr=lr, betas=[0.9,0.98], weight_decay=0.05)
         self.linear_scheduler = LinearLR(self.optimizer, start_factor=lr, end_factor=1e-6, total_iters=num_epochs)
         self.warmup_steps = warmup_steps
         self.warmup_scheduler = LambdaLR(self.optimizer, lambda step: step/warmup_steps)
 
     def train(self):
         self.model.train()
+        if self.mlm_head is not None:
+            self.mlm_head.train()
     
     def eval(self):
         self.model.eval()
+        if self.mlm_head is not None:
+            self.mlm_head.eval()
     
     def to(self, device):
         self.device = device
         self.clip_model.to(device)
         self.model.to(device)
+        if self.mlm_head is not None:
+            self.mlm_head.to(device)
     
     def state_dict(self):
         state_dict = self.model.state_dict()
@@ -58,6 +80,15 @@ class Wrapper(object):
 
     def load_state_dict(self, state_dict):
         self.model.load_state_dict(state_dict)
+
+    def mlm_state_dict(self):
+        if self.mlm_head is None:
+            return None
+        return self.mlm_head.state_dict()
+
+    def load_mlm_state_dict(self, state_dict):
+        if self.mlm_head is not None and state_dict is not None:
+            self.mlm_head.load_state_dict(state_dict)
     
     def encode_image(self, images):
         with torch.no_grad():
@@ -102,25 +133,56 @@ class Wrapper(object):
         itc_loss = (loss_i + loss_t) / 2.0
 
         return itc_loss
-        
 
-    def train_emb(self, images, texts):
+    def forward_mlm(self, img_nodes_emb, mlm_ids, mlm_labels):
+        mlm_ids = mlm_ids.to(self.device)
+        mlm_labels = mlm_labels.to(self.device)
+        with torch.no_grad():
+            mlm_txt_emb = self.clip_model.encode_text_token(mlm_ids)
+        mlm_lengths = torch.argmax(mlm_ids, dim=-1) + 1
+        _, fused_txt, _ = self.model.encode_fused_nodes(img_nodes_emb, mlm_txt_emb, mlm_lengths)
+        scores, labels = self.mlm_head(fused_txt, mlm_labels)
 
-        for param in self.model.parameters():
-            param.grad = None
+        if scores.size(0) == 0:
+            mlm_loss = fused_txt.sum() * 0.0
+            mlm_acc = torch.tensor(0.0, device=fused_txt.device)
+            return mlm_loss, mlm_acc
+
+        scores = scores.float()
+        mlm_loss = compute_mlm(scores, labels) * self.mlm_loss_weight
+        pred = scores.max(1)[1]
+        mlm_acc = (pred == labels).float().mean()
+        return mlm_loss, mlm_acc
+
+    def train_emb(self, images, texts, mlm_ids=None, mlm_labels=None):
+
+        self.optimizer.zero_grad(set_to_none=True)
         img_global_emb, img_nodes_emb,  \
         txt_global_emb, txt_nodes_emb, lengths = self.forward_global_emb(images, texts)
         itc_loss = self.forward_gfga(img_global_emb, img_nodes_emb, txt_global_emb, txt_nodes_emb, lengths)
-        loss = itc_loss
-        loss.backward()
-        clip_grad_norm_(self.model.parameters(), self.grad_clip)
+        total_loss = itc_loss
+
+        mlm_loss_val = 0.0
+        mlm_acc_val = 0.0
+        if self.use_mlm and mlm_ids is not None:
+            mlm_loss, mlm_acc = self.forward_mlm(img_nodes_emb, mlm_ids, mlm_labels)
+            total_loss = total_loss + mlm_loss
+            mlm_loss_val = mlm_loss.item()
+            mlm_acc_val = mlm_acc.item()
+
+        total_loss.backward()
+        clip_grad_norm_(self.tune_params, self.grad_clip)
 
         self.optimizer.step()
         if self.warmup_steps > 0:
             self.warmup_steps -= 1
             self.warmup_scheduler.step()
 
-        return itc_loss
+        return {
+            "itc_loss": itc_loss.item(),
+            "mlm_loss": mlm_loss_val,
+            "mlm_acc": mlm_acc_val
+        }
     
     def visualize(self, images, texts, img_token_idx, txt_token_idx):
         for param in self.model.parameters():
@@ -129,5 +191,3 @@ class Wrapper(object):
         txt_global_emb, txt_nodes_emb, lengths = self.forward_global_emb(images, texts)
         scores = self.model.visualize_forward(img_global_emb, img_nodes_emb, txt_global_emb, txt_nodes_emb, lengths, img_token_idx, txt_token_idx)
         return scores
-
-
